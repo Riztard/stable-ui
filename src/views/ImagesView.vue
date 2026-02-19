@@ -9,6 +9,7 @@ import {
     ElPagination,
     ElPopover,
     ElIcon,
+    ElInput,
 } from 'element-plus';
 import {
     Delete,
@@ -17,6 +18,7 @@ import {
     CircleCheck,
     CircleCheckFilled,
     Sort,
+    Search,
 } from '@element-plus/icons-vue';
 import { computed } from 'vue';
 import { useOptionsStore } from '@/stores/options';
@@ -142,6 +144,16 @@ const splitList = computed(() => {
                     :class="`el-select-dropdown__item ${store.filterBy === option ? 'selected' : ''}`"
                 >{{store.filterBy === option ? "Showing" : "Show"}} {{option}}</div>
             </el-popover>
+            <el-input
+                v-model="store.searchText"
+                placeholder="Search metadata..."
+                clearable
+                style="width: 200px"
+            >
+                <template #prefix>
+                    <el-icon><Search /></el-icon>
+                </template>
+            </el-input>
             <el-popover
                 placement="bottom"
                 title="Image Layout"

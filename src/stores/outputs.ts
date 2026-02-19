@@ -1,14 +1,11 @@
 import { defineStore } from "pinia";
-import { toRef, ref } from "vue";
+import { toRef, ref, watch } from "vue";
 import { useUIStore } from "./ui";
 import { useOptionsStore } from "./options";
 import { loadAsync } from 'jszip';
 import { ElMessage, type UploadFile } from 'element-plus';
-import { useLocalStorage } from "@vueuse/core";
-import { db } from "@/utils/db";
-import { liveQuery, type IndexableType } from "dexie";
-import { from } from 'rxjs';
-import { useObservable } from "@vueuse/rxjs";
+import { useLocalStorage, useDebounce } from "@vueuse/core";
+import { db, type ImageMetadata } from "@/utils/db";
 import { useLiveQuery } from "@/utils/useLiveQuery";
 
 export interface ImageData {
@@ -32,47 +29,77 @@ export interface ImageData {
 }
 
 export const useOutputStore = defineStore("outputs", () => {
-    const outputsLength = useObservable<number, number>(
-        from(
-            liveQuery(() => db.outputs.count())
-        ),
-        {
-            initialValue: 0,
-        },
-    );
     const currentPage = ref(1);
     const sortBy = useLocalStorage<"Newest" | "Oldest">("sortOutputsBy", "Oldest");
     const currentLayout = useLocalStorage<"grid" | "dynamic">("currentImagesLayout", "dynamic");
     const filterBy = ref<"all" | "favourited" | "unfavourited" | 'unrated'>("all");
+    const searchText = useLocalStorage("outputSearchText", "");
+    const debouncedSearchText = useDebounce(searchText, 500);
+
+    function resetPage() {
+        currentPage.value = 1;
+    }
+
+    watch(filterBy, resetPage);
+    watch(searchText, resetPage);
+
+    async function getFilteredIds(): Promise<number[]> {
+        if (!debouncedSearchText.value.trim()) return [];
+        const search = debouncedSearchText.value.toLowerCase();
+        let results: ImageMetadata[];
+        if (filterBy.value === "favourited") {
+            results = await db.imageMetadata.where("starred").equals(1).toArray();
+        } else if (filterBy.value === "unfavourited") {
+            results = await db.imageMetadata.where("starred").equals(0).toArray();
+        } else if (filterBy.value === "unrated") {
+            results = await db.imageMetadata.where("rated").equals(0).toArray();
+        } else {
+            results = await db.imageMetadata.toArray();
+        }
+        const filtered = results.filter((img) => 
+            img.prompt?.toLowerCase().includes(search) ||
+            img.modelName?.toLowerCase().includes(search) ||
+            img.sampler_name?.toLowerCase().includes(search) ||
+            img.scheduler?.toLowerCase().includes(search) ||
+            img.extra_avi?.toLowerCase().includes(search) ||
+            String(img.seed).includes(search)
+        );
+        return sortBy.value === "Newest" ? filtered.reverse().map(img => img.id) : filtered.map(img => img.id);
+    }
+
+    const outputsLength = useLiveQuery<number, number>(
+        async () => {
+            if (debouncedSearchText.value.trim()) {
+                return (await getFilteredIds()).length;
+            }
+            if (filterBy.value === "all") return db.outputs.count();
+            if (filterBy.value === "favourited") return db.outputs.where("starred").equals(1).count();
+            if (filterBy.value === "unfavourited") return db.outputs.where("starred").equals(0).count();
+            return db.outputs.where("rated").equals(0).count();
+        },
+        [ filterBy, debouncedSearchText ],
+        { initialValue: 0 },
+    );
     const currentOutputs = useLiveQuery<ImageData[], ImageData[]>(
-        () => {
+        async () => {
             const store = useOptionsStore();
-
-            let sortedOutputs;
-            if (filterBy.value === "all") {
-                sortedOutputs = db.outputs;
-            } else if (filterBy.value === "favourited") {
-                sortedOutputs = db.outputs.where("starred").equals(1);
-            } else if (filterBy.value === "unfavourited") {
-                sortedOutputs = db.outputs.where("starred").equals(0);
-            } else {
-                sortedOutputs = db.outputs.where("rated").equals(0);
+            if (debouncedSearchText.value.trim()) {
+                const filteredIds = await getFilteredIds();
+                const pageIds = store.pageless === "Enabled" 
+                    ? filteredIds 
+                    : filteredIds.slice((currentPage.value - 1) * store.pageSize, currentPage.value * store.pageSize);
+                return db.outputs.bulkGet(pageIds) as Promise<ImageData[]>;
             }
-
-            if (sortBy.value === "Newest") {
-                sortedOutputs = sortedOutputs.reverse();
-            }
-
+            let sortedOutputs = filterBy.value === "all" ? db.outputs
+                : filterBy.value === "favourited" ? db.outputs.where("starred").equals(1)
+                : filterBy.value === "unfavourited" ? db.outputs.where("starred").equals(0)
+                : db.outputs.where("rated").equals(0);
+            if (sortBy.value === "Newest") sortedOutputs = sortedOutputs.reverse();
             if (store.pageless === "Enabled") return sortedOutputs.toArray();
-            return sortedOutputs
-                .offset((currentPage.value - 1) * store.pageSize)
-                .limit(store.pageSize)
-                .toArray();
+            return sortedOutputs.offset((currentPage.value - 1) * store.pageSize).limit(store.pageSize).toArray();
         },
-        [ toRef(useOptionsStore(), "pageless"), toRef(useOptionsStore(), "pageSize"), currentPage, sortBy, filterBy ],
-        {
-            initialValue: [],
-        },
+        [ toRef(useOptionsStore(), "pageless"), toRef(useOptionsStore(), "pageSize"), currentPage, sortBy, filterBy, debouncedSearchText ],
+        { initialValue: [] },
     );
 
     /**
@@ -95,6 +122,17 @@ export const useOutputStore = defineStore("outputs", () => {
     persistStorage();
     recoverLocalStorageOutputs();
 
+    async function ensureMetadata() {
+        const metaCount = await db.imageMetadata.count();
+        const outputCount = await db.outputs.count();
+        if (metaCount === 0 && outputCount > 0) {
+            const outputs = await db.outputs.toArray();
+            const metadata = outputs.map(({ image, ...rest }) => rest);
+            await db.imageMetadata.bulkPut(metadata);
+        }
+    }
+    ensureMetadata();
+
     /**
      * Appends outputs
      * */
@@ -102,12 +140,14 @@ export const useOutputStore = defineStore("outputs", () => {
         // The database auto increments the ID for us
         const newOutputsWithoutID = newOutputs.map(el => {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
-            const { id, ...rest } = el;
+            const { id, image, ...rest } = el;
             return rest;
         })
         const cleanOutputs = JSON.parse(JSON.stringify(newOutputsWithoutID));
         console.log("Inserting outputs into database", cleanOutputs)
-        const resultingIDs = await db.outputs.bulkAdd(cleanOutputs, undefined, { allKeys: true }) as IndexableType[];
+        const resultingIDs = await db.outputs.bulkAdd(cleanOutputs, undefined, { allKeys: true }) as number[];
+        const metadata = resultingIDs.map((id, idx) => ({ id, ...cleanOutputs[idx] }));
+        await db.imageMetadata.bulkPut(metadata);
         return db.outputs.bulkGet(resultingIDs);
     }
 
@@ -174,16 +214,17 @@ export const useOutputStore = defineStore("outputs", () => {
      * */
     async function toggleStarred(id: number) {
         const output = await db.outputs.get(id);
-        return db.outputs.update(id, {
-            starred: output?.starred ? 0 : 1,
-        });
+        const newStarred = output?.starred ? 0 : 1;
+        await db.outputs.update(id, { starred: newStarred });
+        return db.imageMetadata.update(id, { starred: newStarred });
     }
 
     /**
      * Deletes an output corresponding to an ID
      * */
-    function deleteOutput(id: number) {
-        return db.outputs.delete(id);
+    async function deleteOutput(id: number) {
+        await db.outputs.delete(id);
+        return db.imageMetadata.delete(id);
     }
 
     /**
@@ -193,10 +234,12 @@ export const useOutputStore = defineStore("outputs", () => {
         const uiStore = useUIStore();
         uiStore.selected = [];
         uiStore.multiSelect = false;
-        if (ids === await db.outputs.toCollection().primaryKeys()) {
-            return db.outputs.clear();
+        if (ids.length === await db.outputs.count()) {
+            await db.outputs.clear();
+            return db.imageMetadata.clear();
         }
-        return db.outputs.bulkDelete(ids);
+        await db.outputs.bulkDelete(ids);
+        return db.imageMetadata.bulkDelete(ids);
     }
 
     return {
@@ -207,6 +250,8 @@ export const useOutputStore = defineStore("outputs", () => {
         currentPage,
         currentOutputs,
         currentLayout,
+        searchText,
+        debouncedSearchText,
         // Actions
         deleteOutput,
         deleteMultipleOutputs,
